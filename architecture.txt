@@ -1,0 +1,111 @@
+================================================================================
+ HIGH-PERFORMANCE E-COMMERCE BACKEND ENGINE — ARCHITECTURE
+ Spring Boot 3.5.x / Java 17
+================================================================================
+
+1. LAYERED ARCHITECTURE
+   Controller  -> REST endpoints, DTO mapping, validation.
+   Service     -> business logic, transactions, concurrency control.
+   Repository  -> Spring Data JPA persistence.
+   Cross-cutting (config, security, monitoring, ratelimit, loadbalancer, batch).
+
+   Base package: ecommerce.ecommerceapp
+
+2. CONCURRENCY & DATA INTEGRITY
+   - Optimistic locking: Inventory.@Version. Used for low-contention adjustments
+     (adjustOptimistic), retried via Spring Retry on
+     ObjectOptimisticLockingFailureException. No DB locks held -> high throughput
+     when conflicts are rare.
+   - Pessimistic locking: InventoryRepository.findByProductIdForUpdate issues
+     SELECT ... FOR UPDATE. Used on the checkout hot path (deductPessimistic) where
+     contention on a popular product is high. Serializes buyers, makes oversell
+     impossible, avoids optimistic-retry storms.
+   - Choice rationale: optimistic = cheap reads, pay on conflict; pessimistic =
+     pay upfront with a lock, predictable under heavy contention.
+
+3. ACID TRANSACTIONS
+   CheckoutService.checkout is a single @Transactional unit: all stock deductions +
+   order persistence + cart clearing commit together or roll back together. An
+   InsufficientStockException anywhere rolls the whole order back.
+
+4. ASYNCHRONOUS QUEUES
+   Invoice generation + email/SMS run on a bounded ThreadPoolTaskExecutor
+   (core=4,max=16,queue=500,CallerRunsPolicy). Triggered via a
+   @TransactionalEventListener(AFTER_COMMIT) so notifications only fire for orders
+   that actually committed.
+
+5. BATCH PROCESSING
+   Spring Batch Job (dailySalesJob) -> Step -> Tasklet aggregates the previous day's
+   orders into DailySalesReport. Triggered by @Scheduled cron (01:00 UTC) with a
+   unique run.timestamp param for idempotent, restartable JobInstances.
+
+6. RESOURCE & CAPACITY CONTROL
+   - HikariCP pool capped at 20 (hard ceiling on concurrent DB work).
+   - Bucket4j per-client token bucket (100 req/min) -> HTTP 429 on abuse.
+   - Fair Semaphore (15) throttles concurrent checkouts under the pool size so
+     checkout backpressures at the semaphore, not the connection pool.
+
+7. DISTRIBUTED CACHING
+   Redis-backed @Cacheable on product reads (TTL 5m), evicted on writes. Checkout
+   ALWAYS reads stock from the DB, never the cache, to avoid stale-stock oversell.
+
+8. LOAD DISTRIBUTION SIMULATION
+   In-JVM LoadBalancer routes each /api/** request to a simulated ServerNode
+   (round-robin or least-connections) via an interceptor; per-node atomic counters
+   and X-Served-By header expose distribution. NOTE: simulation only — real
+   horizontal scaling uses an external LB (NGINX/HAProxy/k8s).
+
+9. STRESS TESTING
+   Gatling CheckoutSimulation ramps 120 concurrent users hammering one product's
+   checkout to stress the pessimistic-lock path and verify no oversell.
+
+10. AOP PERFORMANCE MONITORING
+    PerformanceMonitoringAspect wraps every @RestController method (@Around):
+      - resets a ThreadLocal QueryCounter on entry, reads it on exit
+      - measures wall-clock time (System.nanoTime)
+      - measures heap delta (Runtime memory before/after)
+      - logs: endpoint, timeMs, queries, heapDeltaKb, thread
+    A second advice warns on service methods >100ms to localize bottlenecks.
+    Query counts come from a DataSource proxy that increments the counter on each
+    statement creation. This keeps ALL measurement OUT of business code — the
+    defining benefit of using AOP for monitoring: zero instrumentation coupling,
+    one place to change the metric policy. (For execution-exact counts, swap the
+    hand-rolled proxy for datasource-proxy/p6spy.)
+
+11. BENCHMARKING & BOTTLENECK ANALYSIS  (RUN-AND-FILL — DO NOT FABRICATE)
+    Procedure:
+      a. docker compose up -d   (Postgres + Redis)
+      b. ./mvnw spring-boot:run
+      c. Seed product id=1 with known stock via POST /api/products.
+      d. Baseline run: set Hikari pool, semaphore, and Redis OFF/ON per scenario.
+      e. ./mvnw gatling:test -Dgatling.simulationClass=...CheckoutSimulation
+      f. Record numbers from Gatling report + [perf] logs.
+
+    +-------------------------+-----------+-----------+--------------+
+    | Scenario                | p95 (ms)  | Req/s     | Errors (%)   |
+    +-------------------------+-----------+-----------+--------------+
+    | Baseline (no cache)     |  <fill>   |  <fill>   |  <fill>      |
+    | + Redis product cache   |  <fill>   |  <fill>   |  <fill>      |
+    | + Throttle + pool tuned |  <fill>   |  <fill>   |  <fill>      |
+    +-------------------------+-----------+-----------+--------------+
+
+    Likely bottlenecks to look for (confirm with [perf] query counts / DB metrics):
+      - Inventory row lock contention on the hot product (pessimistic path).
+      - Hikari pool exhaustion if pool < concurrent checkouts.
+      - N+1 queries on cart/product reads (watch the queries= metric).
+    Numbers above MUST be filled in from your own runs; they are not provided
+    because real figures require executing the load test in your environment.
+
+================================================================================
+ HOW TO RUN
+================================================================================
+ 1. docker compose up -d
+ 2. ./mvnw spring-boot:run
+ 3. Register: POST /api/auth/register {"username","password"}
+ 4. Login:    POST /api/auth/login -> {"token"}
+ 5. Products: GET /api/products  | POST /api/products (create)
+ 6. Cart:     POST /api/cart/items (Bearer token)
+ 7. Checkout: POST /api/checkout (Bearer token)
+ 8. Reports:  daily @ 01:00 UTC (or invoke the job manually)
+ 9. Stress:   ./mvnw gatling:test -Dgatling.simulationClass=ecommerce.ecommerceapp.stress.CheckoutSimulation
+================================================================================
